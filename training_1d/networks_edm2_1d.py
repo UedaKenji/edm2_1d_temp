@@ -1,5 +1,8 @@
 # Copyright (c) 2024, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
+# Modified by Kenji Ueda (ueda.kenji@nifs.ac.jp) for 1D data processing.
+# Original work by NVIDIA CORPORATION & AFFILIATES.
+#
 # This work is licensed under a Creative Commons
 # Attribution-NonCommercial-ShareAlike 4.0 International License.
 # You should have received a copy of the license along with this
@@ -92,8 +95,16 @@ class MPFourier(torch.nn.Module):
 class MPConv(torch.nn.Module):
     def __init__(self, in_channels, out_channels, kernel):
         super().__init__()
+        self.in_channels = in_channels
         self.out_channels = out_channels
-        self.weight = torch.nn.Parameter(torch.randn(out_channels, in_channels, *kernel))
+        self.kernel = kernel
+        if len(kernel) == 0:
+            # Linear層
+            self.weight = torch.nn.Parameter(torch.randn(out_channels, in_channels))
+        else:
+            # Conv1d層
+            self.weight = torch.nn.Parameter(torch.randn(out_channels, in_channels, *kernel))
+
 
     def forward(self, x, gain=1):
         w = self.weight.to(torch.float32)
@@ -107,6 +118,12 @@ class MPConv(torch.nn.Module):
             return x @ w.t()
         assert w.ndim == 3  # Changed from 4 to 3 for 1D convolutions
         return torch.nn.functional.conv1d(x, w, padding=(w.shape[-1]//2,))
+    def __repr__(self):
+        ksize = self.kernel if len(self.kernel) > 0 else "Linear"
+        return (f"MPConv(in={self.in_channels}, out={self.out_channels}, "
+                f"kernel={ksize}" )
+                #, weight_shape={tuple(self.weight.shape)}, "
+                #f"dtype={self.weight.dtype})")
 
 #----------------------------------------------------------------------------
 # U-Net encoder/decoder block with optional self-attention (Figure 21).
@@ -127,17 +144,26 @@ class Block(torch.nn.Module):
         res_balance         = 0.3,      # Balance between main branch (0) and residual branch (1).
         attn_balance        = 0.3,      # Balance between main branch (0) and self-attention (1).
         clip_act            = 256,      # Clip output activations. None = do not clip.
+        use_pixel_norm     = False,    # Use pixel normalization instead of batch normalization?
+        use_attn_unitnorm   = False,   # Use unit-norm attention (Equation 136)?
     ):
         super().__init__()
         self.out_channels = out_channels
         self.flavor = flavor
         self.resample_filter = resample_filter
         self.resample_mode = resample_mode
-        self.num_heads = out_channels // channels_per_head if attention else 0
+        if attention:
+            assert out_channels % channels_per_head == 0, \
+            f"out_channels={out_channels} must be divisible by channels_per_head={channels_per_head}"
+            self.num_heads = out_channels // channels_per_head
+        else:
+            self.num_heads = 0
         self.dropout = dropout
         self.res_balance = res_balance
         self.attn_balance = attn_balance
         self.clip_act = clip_act
+        self.use_pixel_norm = use_pixel_norm
+        self.use_attn_unitnorm = use_attn_unitnorm
         self.emb_gain = torch.nn.Parameter(torch.zeros([]))
         self.conv_res0 = MPConv(out_channels if flavor == 'enc' else in_channels, out_channels, kernel=[3])
         self.emb_linear = MPConv(emb_channels, out_channels, kernel=[])
@@ -145,6 +171,8 @@ class Block(torch.nn.Module):
         self.conv_skip = MPConv(in_channels, out_channels, kernel=[1]) if in_channels != out_channels else None
         self.attn_qkv = MPConv(out_channels, out_channels * 3, kernel=[1]) if self.num_heads != 0 else None
         self.attn_proj = MPConv(out_channels, out_channels, kernel=[1]) if self.num_heads != 0 else None
+        
+
 
     def forward(self, x, emb):
         # Main branch.
@@ -152,7 +180,8 @@ class Block(torch.nn.Module):
         if self.flavor == 'enc':
             if self.conv_skip is not None:
                 x = self.conv_skip(x)
-            x = normalize(x, dim=1) # pixel norm
+            if self.use_pixel_norm:
+                x = normalize(x, dim=1) # pixel norm
 
         # Residual branch.
         y = self.conv_res0(mp_silu(x))
@@ -171,9 +200,13 @@ class Block(torch.nn.Module):
         # Note: torch.nn.functional.scaled_dot_product_attention() could be used here,
         # but we haven't done sufficient testing to verify that it produces identical results.
         if self.num_heads != 0:
+            B,C,L = x.shape
             y = self.attn_qkv(x)
-            y = y.reshape(y.shape[0], self.num_heads, -1, 3, y.shape[2])  # Changed from y.shape[2] * y.shape[3] to y.shape[2]
-            q, k, v = normalize(y, dim=2).unbind(3) # pixel norm & split
+            y = y.reshape(B, self.num_heads, -1, 3, L)  # Changed from y.shape[2] * y.shape[3] to y.shape[2]
+            if self.use_attn_unitnorm:
+                q, k, v = normalize(y, dim=2).unbind(3) # pixel norm & split
+            else:
+                q, k, v = y.unbind(3)
             w = torch.einsum('nhcq,nhck->nhqk', q, k / np.sqrt(q.shape[2])).softmax(dim=3)
             y = torch.einsum('nhqk,nhck->nhcq', w, v)
             y = self.attn_proj(y.reshape(*x.shape))
