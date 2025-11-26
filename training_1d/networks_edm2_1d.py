@@ -16,6 +16,7 @@ import numpy as np
 import torch
 from torch_utils import persistence
 from torch_utils import misc
+import math
 
 #----------------------------------------------------------------------------
 # Normalize given tensor to unit magnitude with respect to the given
@@ -44,6 +45,7 @@ def resample(x, f=[1,1], mode='keep'):
     c = x.shape[1]
     if mode == 'down':
         return torch.nn.functional.conv1d(x, f.tile([c, 1, 1]), groups=c, stride=2, padding=pad)
+
     assert mode == 'up'
     return torch.nn.functional.conv_transpose1d(x, (f * 2).tile([c, 1, 1]), groups=c, stride=2, padding=pad)
 
@@ -112,19 +114,19 @@ class MPConv(torch.nn.Module):
             with torch.no_grad():
                 self.weight.copy_(normalize(w)) # forced weight normalization
         w = normalize(w) # traditional weight normalization
-        w = w * (gain / np.sqrt(w[0].numel())) # magnitude-preserving scaling
+        fan_in = w[0].numel()
+        #w = w * (gain / np.sqrt(w[0].numel())) # magnitude-preserving scaling
+        w = w * (gain / math.sqrt(fan_in)) # magnitude-preserving scaling
         w = w.to(x.dtype)
         if w.ndim == 2:
             return x @ w.t()
         assert w.ndim == 3  # Changed from 4 to 3 for 1D convolutions
-        return torch.nn.functional.conv1d(x, w, padding=(w.shape[-1]//2,))
+        return torch.nn.functional.conv1d(x, w, padding=w.shape[-1]//2)
     def __repr__(self):
         ksize = self.kernel if len(self.kernel) > 0 else "Linear"
         return (f"MPConv(in={self.in_channels}, out={self.out_channels}, "
-                f"kernel={ksize}" )
-                #, weight_shape={tuple(self.weight.shape)}, "
-                #f"dtype={self.weight.dtype})")
-
+                f"kernel={ksize}, weight_shape={tuple(self.weight.shape)}, "
+                f"dtype={self.weight.dtype})")
 #----------------------------------------------------------------------------
 # U-Net encoder/decoder block with optional self-attention (Figure 21).
 # Modified for 1D data.
@@ -207,7 +209,7 @@ class Block(torch.nn.Module):
                 q, k, v = normalize(y, dim=2).unbind(3) # pixel norm & split
             else:
                 q, k, v = y.unbind(3)
-            w = torch.einsum('nhcq,nhck->nhqk', q, k / np.sqrt(q.shape[2])).softmax(dim=3)
+            w = torch.einsum('nhcq,nhck->nhqk', q, k / math.sqrt(q.shape[2])).softmax(dim=3)
             y = torch.einsum('nhqk,nhck->nhcq', w, v)
             y = self.attn_proj(y.reshape(*x.shape))
             x = mp_sum(x, y, t=self.attn_balance)
@@ -225,7 +227,9 @@ class UNet(torch.nn.Module):
     def __init__(self,
         seq_length,                         # Sequence length (L).
         seq_channels,                       # Sequence channels (C).
-        label_dim,                          # Class label dimensionality. 0 = unconditional.
+        param_dim = 0,                      # joint parameter dimensionality. 0 = unconditional.
+        param_balance=0.5,           # ← 追加: emb への混合比
+        label_dim = 0,                      # Class label dimensionality. 0 = unconditional.
         model_channels      = 192,          # Base multiplier for the number of channels.
         channel_mult        = [1,2,3,4],    # Per-resolution multipliers for the number of channels.
         channel_mult_noise  = None,         # Multiplier for noise embedding dimensionality. None = select based on channel_mult.
@@ -238,8 +242,8 @@ class UNet(torch.nn.Module):
     ):
         super().__init__()
         cblock = [model_channels * x for x in channel_mult]
-        cnoise = model_channels * channel_mult_noise if channel_mult_noise is not None else cblock[0]
-        cemb = model_channels * channel_mult_emb if channel_mult_emb is not None else max(cblock)
+        cnoise = int(model_channels * channel_mult_noise) if channel_mult_noise is not None else cblock[0]
+        cemb = int(model_channels * channel_mult_emb) if channel_mult_emb is not None else max(cblock)
         self.label_balance = label_balance
         self.concat_balance = concat_balance
         self.out_gain = torch.nn.Parameter(torch.zeros([]))
@@ -248,6 +252,11 @@ class UNet(torch.nn.Module):
         self.emb_fourier = MPFourier(cnoise)
         self.emb_noise = MPConv(cnoise, cemb, kernel=[])
         self.emb_label = MPConv(label_dim, cemb, kernel=[]) if label_dim != 0 else None
+        
+        # parameter embedding
+        self.param_dim = param_dim
+        self.param_balance = param_balance
+        self.emb_param = MPConv(param_dim, cemb, kernel=[]) if param_dim != 0 else None
 
         # Encoder.
         self.enc = torch.nn.ModuleDict()
@@ -280,12 +289,23 @@ class UNet(torch.nn.Module):
                 cout = channels
                 self.dec[f'{length}_block{idx}'] = Block(cin, cout, cemb, flavor='dec', attention=(length in attn_lengths), **block_kwargs)
         self.out_conv = MPConv(cout, seq_channels, kernel=[3])
+        
+        if param_dim > 0:
+            self.param_head = MPConv(cout, param_dim, kernel=[])          # (B,C) → (B,D)
 
-    def forward(self, x, noise_labels, class_labels):
-        # Embedding.
-        emb = self.emb_noise(self.emb_fourier(noise_labels))
+
+    def forward(self, x, noise, param=None, class_labels=None):
+        # Embedding (EDM2 流儀)
+        # Ensure all embeddings operate in the same dtype as activations (x.dtype),
+        # to avoid Half/Float mismatches on CUDA when use_fp16=True.
+        emb = self.emb_noise(self.emb_fourier(noise.to(x.dtype)))
         if self.emb_label is not None:
-            emb = mp_sum(emb, self.emb_label(class_labels * np.sqrt(class_labels.shape[1])), t=self.label_balance)
+            lbl = self.emb_label(class_labels * np.sqrt(class_labels.shape[1]))
+            emb = mp_sum(emb, lbl.to(emb.dtype), t=self.label_balance)
+        if (self.emb_param is not None) and (param is not None):
+            # θ は (B, D)。ここでは (前処理された) θ_in を渡す前提（後述）
+            pmb = self.emb_param(param)
+            emb = mp_sum(emb, pmb.to(emb.dtype), t=self.param_balance)
         emb = mp_silu(emb)
 
         # Encoder.
@@ -300,8 +320,19 @@ class UNet(torch.nn.Module):
             if 'block' in name:
                 x = mp_cat(x, skips.pop(), t=self.concat_balance)
             x = block(x, emb)
+        
+        x_feat = x    # X̂
         x = self.out_conv(x, gain=self.out_gain)
-        return x
+
+        if param is None or self.param_dim == 0:
+            return x, None
+        else:
+            param_out = None
+            g = x_feat.mean(dim=2)              # Global Average Pooling over L → (B,C)
+            param_out = self.param_head(g)      # (B, D)
+
+            return x, param_out
+
 
 #----------------------------------------------------------------------------
 # Preconditioning and uncertainty estimation for 1D data.
@@ -311,28 +342,39 @@ class Precond(torch.nn.Module):
     def __init__(self,
         seq_length,             # Sequence length.
         seq_channels,           # Sequence channels.
-        label_dim,              # Class label dimensionality. 0 = unconditional.
+        param_dim = 0,          # joint parameter dimensionality. 0 = unconditional.
+        label_dim = 0,          # Class label dimensionality. 0 = unconditional.
         use_fp16        = True, # Run the model at FP16 precision?
         sigma_data      = 0.5,  # Expected standard deviation of the training data.
-        logvar_channels = 128,  # Intermediate dimensionality for uncertainty estimation.
+        logvar_channels = 64,  # Intermediate dimensionality for uncertainty estimation.
         **unet_kwargs,          # Keyword arguments for UNet.
     ):
         super().__init__()
         self.seq_length = seq_length
         self.seq_channels = seq_channels
         self.label_dim = label_dim
+        self.param_dim = param_dim
         self.use_fp16 = use_fp16
         self.sigma_data = sigma_data
-        self.unet = UNet(seq_length=seq_length, seq_channels=seq_channels, label_dim=label_dim, **unet_kwargs)
+        self.unet = UNet(seq_length=seq_length, seq_channels=seq_channels, param_dim=param_dim, label_dim=label_dim, **unet_kwargs)
         self.logvar_fourier = MPFourier(logvar_channels)
         self.logvar_linear = MPConv(logvar_channels, 1, kernel=[])
 
-    def forward(self, x, sigma, class_labels=None, force_fp32=False, return_logvar=False, **unet_kwargs):
+    def forward(self, x, sigma, param=None, class_labels=None, force_fp32=False, return_logvar=False, **unet_kwargs):
+        # Input validation
+        assert param is None or self.param_dim > 0, "param must be None if param_dim == 0"
+        assert self.param_dim == 0 or param is not None, "param must be provided if param_dim > 0"
+        assert class_labels is None or self.label_dim > 0, "class_labels must be None if label_dim == 0"
+        assert self.label_dim == 0 or class_labels is not None, "class_labels must be provided if label_dim > 0"
+        assert x.shape[1] == self.seq_channels, f"expected x.shape[1] == {self.seq_channels}, got {x.shape[1]}"
+        assert x.shape[2] == self.seq_length, f"expected x.shape[2] == {self.seq_length}, got {x.shape[2]}"
+        
         x = x.to(torch.float32)
         sigma = sigma.to(torch.float32).reshape(-1, 1, 1)  # Changed from reshape(-1, 1, 1, 1) to reshape(-1, 1, 1)
         class_labels = None if self.label_dim == 0 else torch.zeros([1, self.label_dim], device=x.device) if class_labels is None else class_labels.to(torch.float32).reshape(-1, self.label_dim)
         dtype = torch.float16 if (self.use_fp16 and not force_fp32 and x.device.type == 'cuda') else torch.float32
-
+        
+        param = param.to(torch.float32) if param is not None else None
         # Preconditioning weights.
         c_skip = self.sigma_data ** 2 / (sigma ** 2 + self.sigma_data ** 2)
         c_out = sigma * self.sigma_data / (sigma ** 2 + self.sigma_data ** 2).sqrt()
@@ -341,13 +383,16 @@ class Precond(torch.nn.Module):
 
         # Run the model.
         x_in = (c_in * x).to(dtype)
-        F_x = self.unet(x_in, c_noise, class_labels, **unet_kwargs)
+        param_in = (c_in.squeeze(-1).squeeze(-1).unsqueeze(-1) * param).to(dtype) if param is not None else None
+        F_x, F_param = self.unet(x_in, c_noise, param_in, class_labels, **unet_kwargs)
         D_x = c_skip * x + c_out * F_x.to(torch.float32)
+        cs = c_skip.squeeze(-1).squeeze(-1).unsqueeze(-1)   # (B,1)
+        co = c_out.squeeze(-1).squeeze(-1).unsqueeze(-1)    # (B,1)
+        D_param = cs * param + co * F_param.to(torch.float32) if F_param is not None else None
 
-        # Estimate uncertainty if requested.
-        if return_logvar:
-            logvar = self.logvar_linear(self.logvar_fourier(c_noise)).reshape(-1, 1, 1)  # Changed from reshape(-1, 1, 1, 1) to reshape(-1, 1, 1)
-            return D_x, logvar # u(sigma) in Equation 21
-        return D_x
+        # Estimate uncertainty if requested. Always return a 3-tuple:
+        # (D_x, D_param or None, logvar or None)
+        logvar = self.logvar_linear(self.logvar_fourier(c_noise)).reshape(-1,1,1) if return_logvar else None
+        return D_x, D_param, logvar
 
 #----------------------------------------------------------------------------
