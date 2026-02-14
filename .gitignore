@@ -162,3 +162,18 @@ outputs/
 tmp/
 temp/
 *.tmp
+
+# Local Python deps bootstrapped in workspace
+.pydeps/*
+.pyinst/*
+.pydeps
+.pyinst
+# Local training outputs
+training-runs/
+out/
+tmpdata/
+
+# Dataset artifacts (large/binary)
+dataset_cts/*.pkl
+dataset_cts/*.npz
+dataset_cts/*.npy

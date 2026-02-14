@@ -1,0 +1,24 @@
+# config.yaml
+
+probe:
+  beam_freq:   !!float 77e9 # Hz
+#  polarization:
+  antenna_angle: !!float 169 # degrees
+  magfield_angle: !!float 103 # degrees
+  magnetic_field: !!float 2.75 # Tesla
+
+electron:
+  density:     !!float 1.0e19 # m-3
+  temperature: !!float 4e3 # eV
+
+bulk_ions:
+  - name: H
+    charge_number:  1
+    mass_number:   1
+    population_ratio : !!float 1
+    temperature: !!float 4e3 # eV
+  - name: C6
+    charge_number:  6
+    mass_number:   12
+    population_ratio : !!float 1.0e-3
+    temperature: !!float 4.0e3 # eV

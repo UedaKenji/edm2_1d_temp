@@ -94,7 +94,8 @@ class CheckpointIO:
             if obj is None:
                 data[name] = None
             elif isinstance(obj, dict):
-                data[name] = obj
+                # Save as built-in dict to avoid requiring custom globals during unpickling.
+                data[name] = dict(obj)
             elif hasattr(obj, 'state_dict'):
                 data[name] = obj.state_dict()
             elif hasattr(obj, '__getstate__'):
@@ -111,20 +112,54 @@ class CheckpointIO:
     def load(self, pt_path, verbose=True):
         if verbose:
             print0(f'Loading {pt_path} ... ', end='', flush=True)
-        data = torch.load(pt_path, map_location=torch.device('cpu'))
+        # PyTorch 2.6+ defaults to weights_only=True which restricts unpickling of
+        # non-builtin globals (e.g., dnnlib.util.EasyDict). Be permissive but safe:
+        # 1) allowlist EasyDict when supported; 2) prefer safe load; 3) fall back.
+        try:
+            from torch.serialization import add_safe_globals, safe_globals  # type: ignore
+        except Exception:
+            add_safe_globals = None
+            safe_globals = None
+        try:
+            if add_safe_globals is not None:
+                add_safe_globals([dnnlib.EasyDict])  # allowlist for current process
+        except Exception:
+            pass
+        data = None
+        # Try safe load with weights_only=True first.
+        try:
+            if safe_globals is not None:
+                with safe_globals([dnnlib.EasyDict]):
+                    data = torch.load(pt_path, map_location=torch.device('cpu'), weights_only=True)  # type: ignore
+            else:
+                # Older torch without safe_globals: attempt normal load with weights_only=False.
+                data = torch.load(pt_path, map_location=torch.device('cpu'), weights_only=False)  # type: ignore
+        except Exception:
+            # Final fallback (trusted local checkpoints only): unguarded load.
+            data = torch.load(pt_path, map_location=torch.device('cpu'), weights_only=False)  # type: ignore
         for name, obj in self._state_objs.items():
             if obj is None:
-                pass
-            elif isinstance(obj, dict):
-                obj.clear()
-                obj.update(data[name])
+                continue
+            # Be robust to missing or None entries in older checkpoints.
+            state = None
+            try:
+                state = data.get(name, None) if isinstance(data, dict) else None
+            except Exception:
+                state = None
+            if isinstance(obj, dict):
+                if state is not None:
+                    obj.clear()
+                    obj.update(state)
             elif hasattr(obj, 'load_state_dict'):
-                obj.load_state_dict(data[name])
+                if state is not None:
+                    obj.load_state_dict(state)
             elif hasattr(obj, '__setstate__'):
-                obj.__setstate__(data[name])
+                if state is not None:
+                    obj.__setstate__(state)
             elif hasattr(obj, '__dict__'):
-                obj.__dict__.clear()
-                obj.__dict__.update(data[name])
+                if state is not None:
+                    obj.__dict__.clear()
+                    obj.__dict__.update(state)
             else:
                 raise ValueError(f'Invalid state object of type {type(obj).__name__}')
         if verbose:
